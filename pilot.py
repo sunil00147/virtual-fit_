@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 load_dotenv()
 from sqlite_store import initialize, get_batch, get_items, get_dashboard_stats
+from mongo_store import preview_records
 
 from dashboard import dashboard_html
 
@@ -38,6 +39,66 @@ def dashboard_data():
     return {"stats": get_dashboard_stats(), "items": get_items(0, 5000)}
 
 CATEGORIES = ["Upper Body", "Lower Body", "Shorts", "Dress", "Swimwear"]
+
+UPPER_BODY_NAMES = {
+    "t shirt", "t-shirt", "tshirt", "shirt", "shirt top", "top", "blouse",
+    "kurta", "kurti", "crop top", "hoodie", "sweatshirt", "jacket", "coat",
+}
+
+LOWER_BODY_NAMES = {
+    "cargo pants", "cotton trousers", "jeans", "jogger", "legging", "palazzo",
+    "pants", "skirt", "torned jeans", "track pants", "trousers",
+}
+
+SHORT_NAMES = {
+    "biker shorts", "short", "track short",
+}
+
+DRESS_NAMES = {
+    "aline", "anarkali", "coat model frock", "cotton frock", "dress",
+    "embroidery work long frock", "feeding dress", "feeding frock",
+    "feeding gown", "floral frock", "frock", "gown", "jumpsuit",
+    "long frock", "long frock with dupatta", "maxi frock",
+    "mul mul cotton frock", "one piece dress", "velvet frock",
+    "2 piece set", "3 piece set", "3pc cotton suits", "churidar",
+    "co ord set", "co-ord set", "cotton 3 piece set", "dupattas",
+    "ethnic wear", "half saree", "kaftan", "kurti 3 piece set",
+    "kurti set", "lehenga", "party wear", "party wear 3 piece suits",
+    "salwar", "saree", "sharara", "sharara 3 piece set", "thermal wear",
+    "umbrella set",
+}
+
+CATEGORY_REFERENCE_NAMES = {
+    "Lower Body": sorted(LOWER_BODY_NAMES),
+    "Shorts": sorted(SHORT_NAMES),
+    "Dress": sorted(DRESS_NAMES),
+    "Upper Body": sorted(UPPER_BODY_NAMES),
+}
+
+
+def normalize_category_name(value: str) -> str:
+    return " ".join(str(value or "").strip().lower().replace("-", " ").replace("_", " ").split())
+
+
+def resolve_catalog_category(row: dict) -> str | None:
+    candidates = (
+        row.get("item_name"),
+        row.get("item_category"),
+        row.get("product_type"),
+    )
+    normalized = [normalize_category_name(value) for value in candidates if value]
+    for value in normalized:
+        if value == "skirt":
+            return "Shorts"
+        if value in SHORT_NAMES:
+            return "Shorts"
+        if value in LOWER_BODY_NAMES:
+            return "Lower Body"
+        if value in DRESS_NAMES:
+            return "Dress"
+        if value in UPPER_BODY_NAMES:
+            return "Upper Body"
+    return None
 class AnalyzeRequest(BaseModel):
     image_url: Optional[str] = Field(default=None)
     title: Optional[str] = Field(default=None)
@@ -339,6 +400,29 @@ async def local_csv_batch_status(task_id: str):
     if not batch:
         raise HTTPException(status_code=404, detail="Task not found")
     return batch
+
+
+@app.post("/batch/csv/local/{task_id}/mongo-dry-run")
+async def mongo_dry_run(task_id: str):
+    batch = get_batch(task_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    records = get_items(0, 5000, task_id)
+    failed_records = []
+    from sqlite_store import connect
+    with connect() as db:
+        failed_rows = db.execute(
+            "SELECT * FROM vton_item_failed WHERE batch_id=?", (task_id,)
+        ).fetchall()
+        failed_item_ids = {row["item_id"] for row in failed_rows}
+        for row in failed_rows:
+            failed = dict(row)
+            failed["_failed"] = True
+            failed_records.append(failed)
+
+    records = [record for record in records if record["item_id"] not in failed_item_ids]
+    return preview_records(records + failed_records)
 
 
 @app.get("/batch/csv/local/{task_id}/results")

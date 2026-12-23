@@ -37,6 +37,7 @@ def initialize() -> None:
                 fit TEXT,
                 item_image TEXT,
                 lifecycle_status TEXT,
+                catalog_category TEXT,
                 vton_status TEXT NOT NULL DEFAULT 'pending',
                 analysis_status TEXT,
                 technical_json TEXT,
@@ -44,6 +45,7 @@ def initialize() -> None:
                 error TEXT,
                 rejection_reason TEXT,
                 technical_status TEXT,
+                raw_model_response TEXT,
                 processed_at TEXT,
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
@@ -58,21 +60,70 @@ def initialize() -> None:
                 current_row INTEGER NOT NULL DEFAULT 0,
                 total_rows INTEGER NOT NULL DEFAULT 0,
                 error TEXT,
+                mongo_sync_status TEXT,
+                mongo_synced_normal INTEGER NOT NULL DEFAULT 0,
+                mongo_synced_failed INTEGER NOT NULL DEFAULT 0,
+                mongo_sync_error TEXT,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS vton_item_failed (
+                batch_id TEXT,
+                item_id TEXT,
+                app_user_id TEXT,
+                store_id TEXT,
+                title TEXT,
+                item_name TEXT,
+                brand TEXT,
+                gender TEXT,
+                color TEXT,
+                pattern TEXT,
+                fabric TEXT,
+                fit TEXT,
+                item_image TEXT,
+                lifecycle_status TEXT,
+                failure_stage TEXT,
+                failure_type TEXT,
+                error TEXT,
+                rejection_reason TEXT,
+                technical_status TEXT,
+                analysis_status TEXT,
+                technical_json TEXT,
+                analysis_json TEXT,
+                raw_model_response TEXT,
+                processed_at TEXT,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (batch_id, item_id)
             );
 
             CREATE INDEX IF NOT EXISTS idx_vton_item_app_user ON vton_item(app_user_id);
             CREATE INDEX IF NOT EXISTS idx_vton_item_store ON vton_item(store_id);
             CREATE INDEX IF NOT EXISTS idx_vton_item_status ON vton_item(vton_status);
+            CREATE INDEX IF NOT EXISTS idx_vton_failed_item ON vton_item_failed(item_id);
+            CREATE INDEX IF NOT EXISTS idx_vton_failed_batch ON vton_item_failed(batch_id);
+            CREATE INDEX IF NOT EXISTS idx_vton_failed_store ON vton_item_failed(store_id);
+            CREATE INDEX IF NOT EXISTS idx_vton_failed_stage ON vton_item_failed(failure_stage);
             """
         )
         for column, definition in (
             ("rejection_reason", "TEXT"),
             ("technical_status", "TEXT"),
+            ("raw_model_response", "TEXT"),
+            ("catalog_category", "TEXT"),
         ):
             try:
                 db.execute(f"ALTER TABLE vton_item ADD COLUMN {column} {definition}")
+            except sqlite3.OperationalError:
+                pass
+        for column, definition in (
+            ("mongo_sync_status", "TEXT"),
+            ("mongo_synced_normal", "INTEGER NOT NULL DEFAULT 0"),
+            ("mongo_synced_failed", "INTEGER NOT NULL DEFAULT 0"),
+            ("mongo_sync_error", "TEXT"),
+        ):
+            try:
+                db.execute(f"ALTER TABLE batch_runs ADD COLUMN {column} {definition}")
             except sqlite3.OperationalError:
                 pass
         try:
@@ -118,6 +169,23 @@ def update_batch(task_id: str, status: str, processed: int = 0, failed: int = 0,
         )
 
 
+def update_mongo_batch(task_id: str, status: str, synced_normal: int = 0,
+                       synced_failed: int = 0, error: Optional[str] = None) -> None:
+    with connect() as db:
+        db.execute(
+            """
+            UPDATE batch_runs SET
+                mongo_sync_status=?,
+                mongo_synced_normal=?,
+                mongo_synced_failed=?,
+                mongo_sync_error=?,
+                updated_at=datetime('now')
+            WHERE task_id=?
+            """,
+            (status, synced_normal, synced_failed, error, task_id),
+        )
+
+
 def get_batch(task_id: str) -> Optional[dict]:
     with connect() as db:
         row = db.execute("SELECT * FROM batch_runs WHERE task_id=?", (task_id,)).fetchone()
@@ -132,8 +200,8 @@ def upsert_item(record: dict) -> None:
                 batch_id, item_id, app_user_id, store_id, title, item_name, brand, gender,
                 color, pattern, fabric, fit, item_image, lifecycle_status,
                 vton_status, analysis_status, technical_json, analysis_json, error,
-                rejection_reason, technical_status, processed_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+                rejection_reason, technical_status, raw_model_response, processed_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
             ON CONFLICT(item_id) DO UPDATE SET
                 batch_id=excluded.batch_id,
                 app_user_id=excluded.app_user_id,
@@ -155,6 +223,7 @@ def upsert_item(record: dict) -> None:
                 error=excluded.error,
                 rejection_reason=excluded.rejection_reason,
                 technical_status=excluded.technical_status,
+                raw_model_response=excluded.raw_model_response,
                 processed_at=datetime('now'),
                 updated_at=datetime('now')
             """,
@@ -170,6 +239,59 @@ def upsert_item(record: dict) -> None:
                 record.get("error"),
                 record.get("rejection_reason"),
                 record.get("technical_status"),
+                record.get("raw_model_response"),
+            ),
+        )
+
+
+def upsert_failed_item(record: dict) -> None:
+    with connect() as db:
+        db.execute(
+            """
+            INSERT INTO vton_item_failed (
+                batch_id, item_id, app_user_id, store_id, title, item_name, brand, gender,
+                color, pattern, fabric, fit, item_image, lifecycle_status,
+                failure_stage, failure_type, error, rejection_reason, technical_status,
+                analysis_status, technical_json, analysis_json, raw_model_response,
+                processed_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+            ON CONFLICT(batch_id, item_id) DO UPDATE SET
+                app_user_id=excluded.app_user_id,
+                store_id=excluded.store_id,
+                title=excluded.title,
+                item_name=excluded.item_name,
+                brand=excluded.brand,
+                gender=excluded.gender,
+                color=excluded.color,
+                pattern=excluded.pattern,
+                fabric=excluded.fabric,
+                fit=excluded.fit,
+                item_image=excluded.item_image,
+                lifecycle_status=excluded.lifecycle_status,
+                failure_stage=excluded.failure_stage,
+                failure_type=excluded.failure_type,
+                error=excluded.error,
+                rejection_reason=excluded.rejection_reason,
+                technical_status=excluded.technical_status,
+                analysis_status=excluded.analysis_status,
+                technical_json=excluded.technical_json,
+                analysis_json=excluded.analysis_json,
+                raw_model_response=excluded.raw_model_response,
+                processed_at=datetime('now'),
+                updated_at=datetime('now')
+            """,
+            (
+                record.get("batch_id"),
+                record["item_id"], record.get("app_user_id"), record.get("store_id"),
+                record.get("title"), record.get("item_name"), record.get("brand"),
+                record.get("gender"), record.get("color"), record.get("pattern"),
+                record.get("fabric"), record.get("fit"), record.get("item_image"),
+                record.get("lifecycle_status"), record.get("failure_stage"),
+                record.get("failure_type"), record.get("error"),
+                record.get("rejection_reason"), record.get("technical_status"),
+                record.get("analysis_status"), json.dumps(record.get("technical"), ensure_ascii=False),
+                json.dumps(record.get("analysis"), ensure_ascii=False),
+                record.get("raw_model_response"),
             ),
         )
 
